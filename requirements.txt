@@ -1,0 +1,6 @@
+# 化合物物性予測アプリ 依存ライブラリ
+# インストール: python -m pip install -r requirements.txt
+streamlit>=1.36        # st.navigation / st.Page を使用
+rdkit>=2023.9          # 構造パース・物性・描画（pip 版 rdkit。Python 3.14 で動作確認済み）
+pandas>=2.0
+altair>=5.0            # pH-溶解度・化学種分布のグラフ
