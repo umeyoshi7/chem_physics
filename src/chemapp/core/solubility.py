@@ -1,25 +1,15 @@
-"""pH-溶解度プロファイルと化学種（イオン化）分布の計算。
+"""pH ごとのイオン化状態と化学種（電荷状態）分布の計算。
 
-晶析プロセス設計では「どの pH で目的物の溶解度が最小になるか（析出しやすいか）」
-「収率を上げるにはどの pH まで振ればよいか」が重要になる。
-本モジュールは Henderson-Hasselbalch 則に基づき、真の溶解度 S0（中性種の溶解度）と
-pKa から pH 依存の総溶解度 S(pH) を与える。
-
-理論（pH-solubility, Henderson-Hasselbalch）:
-    一塩基酸 HA : S(pH) = S0 · (1 + 10^(pH − pKa))
-    一酸塩基 B  : S(pH) = S0 · (1 + 10^(pKa − pH))     ※ pKa は共役酸 BH⁺ のもの
-    両性(ampholyte, 代表酸 pKa_a・代表塩基 pKa_b):
-                 S(pH) = S0 · (1 + 10^(pH − pKa_a) + 10^(pKa_b − pH))
-
-    ここで S0 は中性種の溶解度（intrinsic solubility）。イオン種は十分溶けると仮定した
-    近似で、実測の共通イオン効果や塩析出（salt limited）領域は含まない点に注意。
+Henderson-Hasselbalch 則に基づき、各解離基の pKa から
+「どの部位が・どの pH 域で・どのイオン形になるか」（イオン化率曲線）と、
+分子全体の正味電荷ごとの存在割合（化学種分布）を与える。
+全解離基を独立とみなす近似で、部位間の相互作用は含まない。
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
-from typing import List, Optional, Sequence
+from typing import List, Sequence
 
 from .pka import ACID, IonizableSite, PKaResult
 
@@ -85,84 +75,26 @@ def site_ionization_curves(
 
 
 @dataclass
-class SolubilityProfile:
-    """pH 格子上の溶解度と、代表 pH での要約値。"""
-
-    ph: List[float]
-    solubility: List[float]          # 総溶解度 S(pH)（S0 と同じ単位）
-    ratio: List[float]               # S(pH) / S0（無次元の可溶化倍率）
-    s0: float
-    unit: str
-    acid_pkas: List[float]
-    base_pkas: List[float]
-
-    def solubility_at(self, ph_value: float) -> float:
-        """任意 pH での総溶解度（線形補間）。"""
-        return self.s0 * _solubilization_ratio(ph_value, self.acid_pkas, self.base_pkas)
-
-    def min_point(self) -> tuple[float, float]:
-        """溶解度が最小となる (pH, S) を返す。晶析に最適な pH の目安。"""
-        i = min(range(len(self.solubility)), key=lambda k: self.solubility[k])
-        return self.ph[i], self.solubility[i]
-
-
-def _solubilization_ratio(
-    ph: float, acid_pkas: Sequence[float], base_pkas: Sequence[float]
-) -> float:
-    """S(pH)/S0 を返す。各解離基の寄与を加算する一般化 Henderson-Hasselbalch。"""
-    ratio = 1.0
-    for pka in acid_pkas:
-        ratio += 10.0 ** (ph - pka)
-    for pka in base_pkas:
-        ratio += 10.0 ** (pka - ph)
-    return ratio
-
-
-def compute_profile(
-    s0: float,
-    pka_result: PKaResult,
-    unit: str = "mg/mL",
-    ph_min: float = 0.0,
-    ph_max: float = 14.0,
-    n_points: int = 141,
-    use_strongest_only: bool = True,
-) -> SolubilityProfile:
-    """pKa 予測結果から pH-溶解度プロファイルを計算する。
-
-    use_strongest_only=True のとき、代表酸（最小 pKa）と代表塩基（最大 pKa）のみを使う
-    （晶析設計での近似として一般的）。False なら検出された全解離基を加算する。
-    """
-    if s0 <= 0:
-        raise ValueError("真の溶解度 S0 は正の値である必要があります。")
-
-    if use_strongest_only:
-        sa = pka_result.strongest_acid()
-        sb = pka_result.strongest_base()
-        acid_pkas = [sa.pka] if sa else []
-        base_pkas = [sb.pka] if sb else []
-    else:
-        acid_pkas = [s.pka for s in pka_result.acids]
-        base_pkas = [s.pka for s in pka_result.bases]
-
-    ph_axis = [ph_min + (ph_max - ph_min) * i / (n_points - 1) for i in range(n_points)]
-    ratio = [_solubilization_ratio(p, acid_pkas, base_pkas) for p in ph_axis]
-    solubility = [s0 * r for r in ratio]
-
-    return SolubilityProfile(
-        ph=ph_axis,
-        solubility=solubility,
-        ratio=ratio,
-        s0=s0,
-        unit=unit,
-        acid_pkas=acid_pkas,
-        base_pkas=base_pkas,
-    )
-
-
-@dataclass
 class SpeciesCurve:
     label: str
     fraction: List[float]  # 0..1
+    charge: int = 0        # その化学種の正味電荷（並び順・塩形の判定に使う）
+    zwitter: bool = False  # 正味電荷 0 だが酸・塩基がイオン化している両性イオンか
+
+
+def _count_distribution(fractions: Sequence[float]) -> List[float]:
+    """独立な各部位のイオン化確率から「イオン化している部位数」の分布を返す。
+
+    dist[k] = ちょうど k 個の部位がイオン化している確率（ベルヌーイ変数の畳み込み）。
+    """
+    dist = [1.0]
+    for f in fractions:
+        nxt = [0.0] * (len(dist) + 1)
+        for k, p in enumerate(dist):
+            nxt[k] += p * (1.0 - f)
+            nxt[k + 1] += p * f
+        dist = nxt
+    return dist
 
 
 def species_distribution(
@@ -170,45 +102,104 @@ def species_distribution(
     ph_min: float = 0.0,
     ph_max: float = 14.0,
     n_points: int = 141,
-    use_strongest_only: bool = True,
+    min_fraction: float = 0.01,
 ) -> tuple[List[float], List[SpeciesCurve]]:
-    """pH に対する主要化学種の存在割合を返す（参照ページの化学種分布曲線に相当）。
+    """pH に対する化学種（電荷状態）の存在割合を返す。
 
-    代表酸・代表塩基のみを用い、中性 / 陰イオン(酸解離後) / 陽イオン(塩基プロトン化) の
-    3 種のモル分率を近似的に与える。両性の場合はこの 3 種で表現する。
+    全解離基を独立とみなし、各 pH で
+    「塩基 nb 個がプロトン化 × 酸 na 個が解離」した状態の確率を畳み込みで求め、
+    正味電荷 z = nb − na ごとに集計する（z = 0 は中性種と両性イオンに分けて表示）。
+    これにより +2 → +1 → 0 → −1 … の多段プロトン化が正しく表現され、
+    「pH 4 以下では 2 価陽イオン（＝2塩酸塩に相当）が優勢」のような判断ができる。
+    最大存在割合が min_fraction 未満の曲線は省く。
     """
-    # 代表部位（最も強い酸 / 塩基）。ラベルに官能基名を出すため site を保持する。
-    sa = pka_result.strongest_acid()
-    sb = pka_result.strongest_base()
-    acid_pka = sa.pka if sa else None
-    base_pka = sb.pka if sb else None
-
+    acids = pka_result.acids
+    bases = pka_result.bases
     ph_axis = make_ph_axis(ph_min, ph_max, n_points)
 
+    # {(nb, na): [pH ごとの存在割合]}
+    states: dict[tuple[int, int], List[float]] = {}
+    for i, p in enumerate(ph_axis):
+        dist_b = _count_distribution([ionized_fraction(s, p) for s in bases])
+        dist_a = _count_distribution([ionized_fraction(s, p) for s in acids])
+        for nb, pb in enumerate(dist_b):
+            for na, pa in enumerate(dist_a):
+                key = (nb, na)
+                if key not in states:
+                    states[key] = [0.0] * len(ph_axis)
+                states[key][i] = pb * pa
+
+    # 正味電荷ごとに集計（z=0 は「完全中性」と「両性イオン」を区別）。
+    merged: dict[tuple[int, bool], List[float]] = {}
+    for (nb, na), frac in states.items():
+        z = nb - na
+        zwitter = z == 0 and nb > 0
+        key = (z, zwitter)
+        if key not in merged:
+            merged[key] = [0.0] * len(ph_axis)
+        merged[key] = [a + b for a, b in zip(merged[key], frac)]
+
     curves: List[SpeciesCurve] = []
-    frac_anion: List[float] = []
-    frac_cation: List[float] = []
-    frac_neutral: List[float] = []
-
-    for p in ph_axis:
-        # 非正規化の相対量: 中性=1、陰イオン=10^(pH-pKa_acid)、陽イオン=10^(pKa_base-pH)
-        w_neutral = 1.0
-        w_anion = 10.0 ** (p - acid_pka) if acid_pka is not None else 0.0
-        w_cation = 10.0 ** (base_pka - p) if base_pka is not None else 0.0
-        total = w_neutral + w_anion + w_cation
-        frac_neutral.append(w_neutral / total)
-        frac_anion.append(w_anion / total)
-        frac_cation.append(w_cation / total)
-
-    # どの官能基のイオン化かをラベルに明示する（「どこがイオン化しているか」を分かりやすく）。
-    if sb is not None:
+    for (z, zwitter), frac in sorted(merged.items(), key=lambda kv: -kv[0][0]):
+        if max(frac) < min_fraction:
+            continue
         curves.append(
-            SpeciesCurve(f"陽イオン BH⁺（{sb.group} がプロトン化）", frac_cation)
+            SpeciesCurve(_charge_label(z, zwitter), frac, charge=z, zwitter=zwitter)
         )
-    curves.append(SpeciesCurve("中性種（イオン化なし）", frac_neutral))
-    if sa is not None:
-        curves.append(
-            SpeciesCurve(f"陰イオン A⁻（{sa.group} が解離）", frac_anion)
-        )
-
     return ph_axis, curves
+
+
+def _charge_label(z: int, zwitter: bool) -> str:
+    if z > 0:
+        return f"陽イオン {z:+d}（塩基 {z} 個がプロトン化）"
+    if z < 0:
+        return f"陰イオン {z:+d}（酸 {-z} 個が解離）"
+    if zwitter:
+        return "両性イオン ±0（酸・塩基が同数イオン化）"
+    return "中性種（イオン化なし）"
+
+
+@dataclass
+class DominantRegion:
+    """ある pH 範囲で最も優勢な化学種。塩形の目安の表示に使う。"""
+
+    ph_lo: float
+    ph_hi: float
+    label: str
+    charge: int
+    zwitter: bool = False
+
+    @property
+    def salt_hint(self) -> str:
+        """対イオンを HCl / Na と仮定した場合の塩形の目安。"""
+        if self.charge > 0:
+            return f"{self.charge}塩酸塩に相当（HCl 塩の場合）"
+        if self.charge < 0:
+            return f"{-self.charge}Na 塩に相当（Na 塩の場合）"
+        if self.zwitter:
+            return "両性イオン（塩形は結晶化条件に依存）"
+        return "フリー体（中性）"
+
+
+def dominant_species_regions(
+    ph_axis: Sequence[float], curves: Sequence[SpeciesCurve]
+) -> List[DominantRegion]:
+    """pH 軸上で優勢な化学種が切り替わる区間を列挙する。"""
+    if not curves:
+        return []
+    regions: List[DominantRegion] = []
+    start = ph_axis[0]
+    prev = max(curves, key=lambda c: c.fraction[0])
+    for i, p in enumerate(ph_axis[1:], start=1):
+        cur = max(curves, key=lambda c: c.fraction[i])
+        if cur is not prev:
+            # 切り替わり点は前後の中点で近似。
+            mid = (ph_axis[i - 1] + p) / 2.0
+            regions.append(
+                DominantRegion(start, mid, prev.label, prev.charge, prev.zwitter)
+            )
+            start, prev = mid, cur
+    regions.append(
+        DominantRegion(start, ph_axis[-1], prev.label, prev.charge, prev.zwitter)
+    )
+    return regions

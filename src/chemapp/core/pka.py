@@ -333,6 +333,150 @@ def _adjust_amine(mol: Chem.Mol, match: Tuple[int, ...], base: float) -> Tuple[f
     return max(pka, 1.0), "、".join(notes)
 
 
+# --- 複素芳香環塩基（ピリジン / チアゾール / イミダゾールなど）の環置換基補正 ---
+# ΔpKa テーブル: {置換基種別: (環N の隣接位, それ以外の環位置)}。
+# 代表的な文献値からの逆算:
+#   2-メチルチアゾール 3.40 (母核 2.53) → 隣接アルキル +0.8
+#   2-アミノチアゾール 5.39            → 隣接アミノ +2.9
+#   2-メチルピリジン 5.97 (母核 5.23) / 4-メチルピリジン 6.02
+#   3-クロロピリジン 2.84 / 2-クロロピリジン 0.72
+#   2-メトキシピリジン 3.28 / 4-メトキシピリジン 6.62（隣接と遠隔で符号が逆転）
+_RING_N_DELTAS: Dict[str, Tuple[float, float]] = {
+    #               (隣接,  遠隔)
+    "amino":       (+2.9, +2.3),
+    "ureido":      (+1.7, +1.1),   # ウレア/カルバメートは第2の N/O が C=O へ供与し、
+                                   # 単純アミドより電子供与が強い（σp: NHCONH₂ −0.24 vs NHCOCH₃ 0.00）
+    "acylamino":   (+1.3, +0.8),   # 単純アミドはアミノより電子供与が弱い
+    "alkyl":       (+0.8, +0.5),
+    "aryl":        (-0.3, -0.3),   # 共役による弱い電子求引
+    "n_heteroaryl": (-0.8, -0.8),  # ピリジン型 N を含む電子不足ヘテロアリール
+    "alkoxy":      (-1.9, +1.0),
+    "halogen":     (-3.0, -1.5),
+    "nitro":       (-4.0, -2.5),
+    "cyano":       (-3.0, -2.0),
+    "carbonyl":    (-1.5, -1.0),
+}
+
+_RING_SUB_LABEL = {
+    "amino": "NH₂/NHR",
+    "ureido": "NHC(=O)N(ウレア)",
+    "acylamino": "NHC(=O)",
+    "alkyl": "アルキル",
+    "aryl": "アリール",
+    "n_heteroaryl": "N-ヘテロアリール",
+    "alkoxy": "OR",
+    "halogen": "ハロゲン",
+    "nitro": "NO₂",
+    "cyano": "CN",
+    "carbonyl": "C=O",
+}
+
+
+def _classify_ring_substituent(atom: Chem.Atom) -> Optional[str]:
+    """環炭素に付いた exo 置換基原子を _RING_N_DELTAS の種別に分類する。"""
+    sym = atom.GetSymbol()
+    if sym in _HALOGENS:
+        return "halogen"
+    if atom.GetIsAromatic():
+        # ピリジン型 N（H なしの芳香族 N）を含む環は電子不足で、
+        # フェニルより強い電子求引として扱う（ビチアゾールなど）。
+        mol = atom.GetOwningMol()
+        for ring in mol.GetRingInfo().AtomRings():
+            if atom.GetIdx() not in ring:
+                continue
+            if any(
+                mol.GetAtomWithIdx(i).GetAtomicNum() == 7
+                and mol.GetAtomWithIdx(i).GetIsAromatic()
+                and mol.GetAtomWithIdx(i).GetTotalNumHs() == 0
+                and mol.GetAtomWithIdx(i).GetFormalCharge() == 0
+                for i in ring
+            ):
+                return "n_heteroaryl"
+        return "aryl"
+    if sym == "N":
+        if sum(1 for x in atom.GetNeighbors() if x.GetAtomicNum() == 8) >= 2:
+            return "nitro"
+        if _is_amide_n(atom):
+            # カルボニル炭素がさらに N（ウレア）/ 単結合 O（カルバメート）を持てば、
+            # その供与で C=O の求引が弱まる → 単純アミドと区別する。
+            for c in atom.GetNeighbors():
+                if c.GetAtomicNum() != 6 or not _has_carbonyl(c):
+                    continue
+                for x in c.GetNeighbors():
+                    if x.GetIdx() == atom.GetIdx():
+                        continue
+                    if x.GetAtomicNum() == 7:
+                        return "ureido"
+                    if x.GetAtomicNum() == 8 and all(
+                        b.GetBondType() == Chem.BondType.SINGLE
+                        for b in x.GetBonds()
+                        if b.GetOtherAtom(x).GetIdx() == c.GetIdx()
+                    ):
+                        return "ureido"  # カルバメートも同等に扱う
+            return "acylamino"
+        return "amino"
+    if sym == "O":
+        return "alkoxy"
+    if sym == "C":
+        if any(
+            b.GetBondType() == Chem.BondType.TRIPLE
+            and b.GetOtherAtom(atom).GetAtomicNum() == 7
+            for b in atom.GetBonds()
+        ):
+            return "cyano"
+        if _has_carbonyl(atom):
+            return "carbonyl"
+        return "alkyl"
+    return None
+
+
+def _adjust_ring_base(mol: Chem.Mol, match: Tuple[int, ...], base: float) -> Tuple[float, str]:
+    """複素芳香環の環内 N 塩基: 環置換基と縮環による補正。
+
+    同じ「チアゾール」でも 2-アミノ体・2-アルキル体・縮環体（ベンゾチアゾール）で
+    pKa は大きく異なるため、環上の置換環境から ΔpKa を積算する。
+    match[0] は SMARTS 上の塩基性 [nX2]。
+    """
+    n_idx = match[0]
+    # match の環原子（SMARTS は環全体にマッチする）。
+    ring = set(match)
+    n_atom = mol.GetAtomWithIdx(n_idx)
+    adjacent = {a.GetIdx() for a in n_atom.GetNeighbors() if a.GetIdx() in ring}
+
+    total = 0.0
+    parts: List[str] = []
+    fused = False
+    ri = mol.GetRingInfo()
+    for r_idx in ring:
+        if r_idx == n_idx:
+            continue
+        r_atom = mol.GetAtomWithIdx(r_idx)
+        # 縮環（ベンゾチアゾール / キノリン等）: 環原子が別の芳香環にも属する。
+        if not fused and ri.NumAtomRings(r_idx) >= 2:
+            fused = True
+        for s in r_atom.GetNeighbors():
+            if s.GetIdx() in ring:
+                continue
+            # 縮環相手の環原子は「置換基」ではないので数えない（縮環補正で扱う）。
+            if ri.AreAtomsInSameRing(r_idx, s.GetIdx()):
+                continue
+            kind = _classify_ring_substituent(s)
+            if kind is None or kind not in _RING_N_DELTAS:
+                continue
+            col = 0 if r_idx in adjacent else 1
+            d = _RING_N_DELTAS[kind][col]
+            if d == 0.0:
+                continue
+            total += d
+            pos = "隣接" if col == 0 else "遠隔"
+            parts.append(f"{pos}-{_RING_SUB_LABEL[kind]}")
+    if fused:
+        total -= 1.0
+        parts.append("縮環")
+    note = f"環置換基補正 {total:+.1f}（{'、'.join(parts)}）" if parts else ""
+    return max(base + total, -5.0), note
+
+
 # ---------------------------------------------------------------------------
 # 既定実装: SMARTS × 代表 pKa テーブル + 置換基補正
 # ---------------------------------------------------------------------------
@@ -362,12 +506,12 @@ _RULES: List[Tuple[str, str, float, str, Optional[_AdjustFn]]] = [
      "[NX3;H1;!$(NC=O);!$(N=*)]([CX4])[CX4]", _adjust_amine),
     ("脂肪族第一級アミン", BASE, 10.6,
      "[NX3;H2;!$(NC=O);!$(N=*)][CX4]", _adjust_amine),
-    ("イミダゾール",     BASE,  6.9, "c1cnc[nH]1", None),
-    ("ピラゾール",       BASE,  2.5, "[nX2]1[nH]ccc1", None),
-    ("チアゾール",       BASE,  2.5, "[nX2]1cscc1", None),
-    ("オキサゾール",     BASE,  0.8, "[nX2]1cocc1", None),
-    ("ピリミジン",       BASE,  1.3, "[nX2]1ccncc1", None),
-    ("ピリジン",         BASE,  5.2, "[nX2]1ccccc1", None),
+    ("イミダゾール",     BASE,  6.9, "[nX2]1c[nH]cc1", _adjust_ring_base),
+    ("ピラゾール",       BASE,  2.5, "[nX2]1[nH]ccc1", _adjust_ring_base),
+    ("チアゾール",       BASE,  2.5, "[nX2]1cscc1", _adjust_ring_base),
+    ("オキサゾール",     BASE,  0.8, "[nX2]1cocc1", _adjust_ring_base),
+    ("ピリミジン",       BASE,  1.3, "[nX2]1ccncc1", _adjust_ring_base),
+    ("ピリジン",         BASE,  5.2, "[nX2]1ccccc1", _adjust_ring_base),
     ("芳香族アミン(アニリン)", BASE, 4.6,
      "[NX3;H2,H1;!$(NC=O)][c]", _adjust_aniline),
 ]

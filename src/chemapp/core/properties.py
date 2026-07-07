@@ -44,18 +44,16 @@ def estimate_intrinsic_solubility_mg_ml(mol: Chem.Mol) -> float:
 def log_d(mol: Chem.Mol, ph: float = 7.4) -> float:
     """LogD(pH) の推算: LogP から Henderson-Hasselbalch でイオン化補正。
 
-    LogD = LogP − log10(1 + 10^(pH−pKa_acid)) − log10(1 + 10^(pKa_base−pH))
-    （代表酸・代表塩基のみ考慮する近似）
+    LogD = LogP − Σ_酸 log10(1 + 10^(pH−pKa)) − Σ_塩基 log10(1 + 10^(pKa−pH))
+    （全解離基を独立とみなす近似。LogD = LogP + log10 f_中性 に等しい）
     """
     logp = Crippen.MolLogP(mol)
     pka = predict_pka(mol)
-    sa = pka.strongest_acid()
-    sb = pka.strongest_base()
     d = logp
-    if sa is not None:
-        d -= math.log10(1.0 + 10.0 ** (ph - sa.pka))
-    if sb is not None:
-        d -= math.log10(1.0 + 10.0 ** (sb.pka - ph))
+    for s in pka.acids:
+        d -= math.log10(1.0 + 10.0 ** min(ph - s.pka, 30.0))
+    for s in pka.bases:
+        d -= math.log10(1.0 + 10.0 ** min(s.pka - ph, 30.0))
     return d
 
 
@@ -106,30 +104,3 @@ def calculate_properties(mol: Chem.Mol) -> List[PropertyValue]:
             PropertyValue(key=key, name=name, value=float(func(mol)), unit=unit, description=desc)
         )
     return results
-
-
-@dataclass
-class Lipinski5:
-    passes: bool
-    violations: List[str]
-
-
-def lipinski_rule_of_five(mol: Chem.Mol) -> Lipinski5:
-    """Lipinski のルールオブファイブ（経口吸収の目安）を評価する。"""
-    violations: List[str] = []
-    mw = Descriptors.MolWt(mol)
-    logp = Crippen.MolLogP(mol)
-    hbd = Lipinski.NumHDonors(mol)
-    hba = Lipinski.NumHAcceptors(mol)
-
-    if mw > 500:
-        violations.append(f"分子量 {mw:.0f} > 500")
-    if logp > 5:
-        violations.append(f"LogP {logp:.1f} > 5")
-    if hbd > 5:
-        violations.append(f"HBD {hbd} > 5")
-    if hba > 10:
-        violations.append(f"HBA {hba} > 10")
-
-    # Ro5 は「違反 1 つまでは許容」が一般的な運用。
-    return Lipinski5(passes=len(violations) <= 1, violations=violations)

@@ -1,10 +1,8 @@
-"""機能: pKa 予測 & pH-溶解度プロファイル。
+"""機能: pKa 予測 & イオン化状態。
 
-晶析プロセス設計での溶解度推算を主目的とする。
 1. SMILES から解離基を検出し pKa を推算（構造上に酸=赤/塩基=青でハイライト）。
 2. 指定 pH での各部位のイオン化状態（どこが・何 % イオン化しているか）を表示。
-3. 真の溶解度 S0（ESOL による自動推算値を既定）から pH-溶解度曲線を描く。
-4. 化学種（イオン化）分布曲線を描く。
+3. 化学種（電荷状態）分布曲線と、塩形の目安を描く。
 """
 
 from __future__ import annotations
@@ -15,9 +13,8 @@ import streamlit as st
 
 from chemapp.core.depict import ionizable_highlight, ionization_state_highlight
 from chemapp.core.pka import ACID, predict_pka
-from chemapp.core.properties import estimate_intrinsic_solubility_mg_ml
 from chemapp.core.solubility import (
-    compute_profile,
+    dominant_species_regions,
     ionized_fraction,
     net_charge_at,
     site_ionization_curves,
@@ -27,34 +24,22 @@ from chemapp.features.base import Feature
 from chemapp.ui.widgets import molecule_input, show_structure
 
 # このページ専用の session_state キー（機能ごとに名前空間を分ける）。
-_S0_KEY = "pka_sol_s0"
-_UNIT_KEY = "pka_sol_unit"
-_ALLGROUPS_KEY = "pka_sol_allgroups"
 _PH_KEY = "pka_sol_ph"
-_LAST_SMILES_KEY = "pka_sol_last_smiles"
 
 
 def render() -> None:
-    st.title("pKa 予測 & 溶解度プロファイル")
-    st.caption("解離基から pKa を推算し、晶析設計に使う pH-溶解度プロファイルを描画します。")
+    st.title("pKa 予測 & イオン化状態")
+    st.caption("解離基から pKa を推算し、pH ごとのイオン化状態と化学種分布を表示します。")
 
     mol = molecule_input()
     if not mol.ok:
-        st.info("有効な SMILES を入力すると pKa と溶解度が計算されます。")
+        st.info("有効な SMILES を入力すると pKa が計算されます。")
         return
 
     pka = predict_pka(mol.mol)
-
-    # 分子が変わったら S0 の既定値を ESOL 推算で更新する。
-    # （number_input 生成前なので session_state を書き換えてよい）
     _init_state()
-    canon = mol.canonical_smiles
-    if st.session_state[_LAST_SMILES_KEY] != canon:
-        st.session_state[_LAST_SMILES_KEY] = canon
-        est = estimate_intrinsic_solubility_mg_ml(mol.mol)
-        st.session_state[_S0_KEY] = max(round(est, 4), 1e-6)
 
-    # --- 構造 + pKa 一覧 ---------------------------------------------------
+    # --- 構造 + pKa 一覧（横並び）------------------------------------------
     left, right = st.columns([1, 1])
     with left:
         st.subheader("構造式（解離基ハイライト）")
@@ -79,12 +64,12 @@ def render() -> None:
             )
             st.dataframe(df, hide_index=True, width="stretch")
         else:
-            st.info("解離基が検出されませんでした（中性）。溶解度は pH に依存しません。")
+            st.info("解離基が検出されませんでした（中性）。")
 
     st.warning(
         "pKa は官能基の代表値に置換基効果の経験的補正を加えた**概算**です"
         "（立体効果・複雑な分子内相互作用は未考慮）。"
-        " 厳密な晶析設計では実測 pKa の使用を推奨します。"
+        " 厳密な用途では実測 pKa の使用を推奨します。"
     )
 
     if not pka.is_ionizable:
@@ -92,7 +77,7 @@ def render() -> None:
 
     st.divider()
 
-    # --- イオン化状態ビューア ----------------------------------------------
+    # --- イオン化状態ビューア（縦並び）------------------------------------
     st.subheader("イオン化状態（pH を指定して確認）")
     st.caption("スライダーの pH で「どの部位が・どのくらい」イオン化しているかを表示します。")
     ph_sel = st.slider("pH", 0.0, 14.0, step=0.1, key=_PH_KEY)
@@ -126,68 +111,50 @@ def render() -> None:
 
     st.divider()
 
-    # --- 溶解度の入力 -----------------------------------------------------
-    st.subheader("pH-溶解度プロファイル（晶析設計）")
-    c1, c2, c3 = st.columns([2, 1, 2])
-    with c1:
-        st.number_input(
-            "真の溶解度 S₀（中性種の溶解度）",
-            min_value=1e-6,
-            step=0.1,
-            format="%.4f",
-            key=_S0_KEY,
-            help="既定値は ESOL 法による推算値（mg/mL 基準）。実測値があれば上書きしてください。",
-        )
-        st.caption("既定値は ESOL 推算。実測 S₀ があれば必ず置き換えてください。")
-    with c2:
-        st.selectbox("単位", ["mg/mL", "g/L", "mol/L", "µg/mL"], key=_UNIT_KEY)
-    with c3:
-        st.checkbox(
-            "全解離基を考慮（既定は代表酸・代表塩基のみ）",
-            key=_ALLGROUPS_KEY,
-            help="off の場合、最も強い酸と塩基のみで近似します（晶析設計での慣例）。",
-        )
-
-    s0 = st.session_state[_S0_KEY]
-    unit = st.session_state[_UNIT_KEY]
-    use_strongest = not st.session_state[_ALLGROUPS_KEY]
-
-    profile = compute_profile(s0, pka, unit=unit, use_strongest_only=use_strongest)
-
-    # 溶解度が最小 = 最も析出しやすい pH。
-    ph_min, s_min = profile.min_point()
-    m1, m2, m3 = st.columns(3)
-    m1.metric("最小溶解度の pH", f"{ph_min:.1f}", help="晶析（析出）に有利な pH の目安")
-    m2.metric("そのときの溶解度", f"{s_min:.4g} {unit}")
-    s_at7 = profile.solubility_at(7.0)
-    m3.metric("pH 7 での溶解度", f"{s_at7:.4g} {unit}")
-
-    _plot_solubility(profile, unit)
-
-    st.divider()
-    st.subheader("化学種（イオン化）分布")
-    st.caption("凡例に「どの官能基のイオン化か」を表示しています。")
-    ph_axis2, curves = species_distribution(pka, use_strongest_only=use_strongest)
+    # --- 化学種（電荷状態）分布 -------------------------------------------
+    st.subheader("化学種（電荷状態）分布")
+    st.caption(
+        "全解離基を独立とみなし、正味電荷ごと（… +2 / +1 / 0 / −1 …）の存在割合を"
+        "計算しています。多段プロトン化（2塩酸塩 ⇄ 1塩酸塩など）が反映されます。"
+    )
+    ph_axis2, curves = species_distribution(pka)
     _plot_species(ph_axis2, curves, ph_sel)
+
+    # 優勢な電荷状態が切り替わる pH 域と、対応する塩形の目安。
+    regions = dominant_species_regions(ph_axis2, curves)
+    if regions:
+        st.markdown("**優勢な化学種と塩形の目安**")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "pH 範囲": f"{r.ph_lo:.1f} – {r.ph_hi:.1f}",
+                        "優勢な化学種": r.label,
+                        "塩形の目安": r.salt_hint,
+                    }
+                    for r in regions
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(
+            "塩形はあくまで**電荷状態からの目安**です。実際の塩形成は対イオン・"
+            "溶媒・結晶化条件に依存します。"
+        )
 
     with st.expander("計算式について（Henderson-Hasselbalch）"):
         st.markdown(
-            "一塩基酸: $S(pH) = S_0\\,(1 + 10^{\\,pH - pKa})$  \n"
-            "一酸塩基: $S(pH) = S_0\\,(1 + 10^{\\,pKa - pH})$  \n"
-            "両性: $S(pH) = S_0\\,(1 + 10^{\\,pH - pKa_a} + 10^{\\,pKa_b - pH})$  \n\n"
-            "$S_0$ は中性種の固有溶解度。イオン種は十分溶けるとする近似で、"
-            "共通イオン効果・塩析出領域は含みません。  \n"
             "イオン化率: 酸 $f_{A^-} = 1/(1+10^{\\,pKa-pH})$、"
-            "塩基 $f_{BH^+} = 1/(1+10^{\\,pH-pKa})$"
+            "塩基 $f_{BH^+} = 1/(1+10^{\\,pH-pKa})$  \n\n"
+            "電荷状態分布: 各解離基のイオン化を独立な確率事象とみなし、"
+            "「塩基 $n_b$ 個がプロトン化 × 酸 $n_a$ 個が解離」の確率を畳み込みで求め、"
+            "正味電荷 $z = n_b - n_a$ ごとに集計しています。"
         )
 
 
 def _init_state() -> None:
-    st.session_state.setdefault(_S0_KEY, 0.5)
-    st.session_state.setdefault(_UNIT_KEY, "mg/mL")
-    st.session_state.setdefault(_ALLGROUPS_KEY, False)
     st.session_state.setdefault(_PH_KEY, 7.0)
-    st.session_state.setdefault(_LAST_SMILES_KEY, "")
 
 
 def _ph_rule(ph_sel: float) -> alt.Chart:
@@ -224,34 +191,13 @@ def _plot_site_ionization(ph_axis, curves, ph_sel: float) -> None:
     st.caption("各解離部位のイオン化率（0 = 中性、1 = 完全イオン化）。破線は上で選択した pH。")
 
 
-def _plot_solubility(profile, unit: str) -> None:
-    df = pd.DataFrame({"pH": profile.ph, "溶解度": profile.solubility})
-    ph_min, s_min = profile.min_point()
-
-    line = (
-        alt.Chart(df)
-        .mark_line(color="#2b8cbe", strokeWidth=2.5)
-        .encode(
-            x=alt.X("pH:Q", title="pH", scale=alt.Scale(domain=[0, 14])),
-            y=alt.Y("溶解度:Q", title=f"総溶解度 S ({unit})", scale=alt.Scale(type="log")),
-            tooltip=[alt.Tooltip("pH:Q", format=".1f"), alt.Tooltip("溶解度:Q", format=".4g")],
-        )
-    )
-    marker = (
-        alt.Chart(pd.DataFrame({"pH": [ph_min], "溶解度": [s_min]}))
-        .mark_point(color="#d7301f", size=90, filled=True)
-        .encode(x="pH:Q", y="溶解度:Q")
-    )
-    st.altair_chart((line + marker).properties(height=320), width="stretch")
-    st.caption("赤い点 = 溶解度が最小の点（最も析出しやすい pH）。縦軸は対数。")
-
-
 def _plot_species(ph_axis, curves, ph_sel: float) -> None:
     rows = []
     for curve in curves:
         for p, f in zip(ph_axis, curve.fraction):
             rows.append({"pH": p, "化学種": curve.label, "存在割合": f})
     df = pd.DataFrame(rows)
+    order = [c.label for c in curves]  # 電荷の大きい順（+2 → +1 → 0 → −1 …）
 
     chart = (
         alt.Chart(df)
@@ -260,20 +206,21 @@ def _plot_species(ph_axis, curves, ph_sel: float) -> None:
             x=alt.X("pH:Q", title="pH", scale=alt.Scale(domain=[0, 14])),
             y=alt.Y("存在割合:Q", title="モル分率", stack="normalize"),
             color=alt.Color(
-                "化学種:N", title="化学種",
+                "化学種:N", title="化学種", sort=order,
                 legend=alt.Legend(orient="bottom", direction="vertical"),
             ),
+            order=alt.Order("color_化学種_sort_index:Q"),
             tooltip=["化学種:N", alt.Tooltip("pH:Q", format=".1f"), alt.Tooltip("存在割合:Q", format=".2f")],
         )
         .properties(height=300)
     )
-    st.altair_chart(chart, width="stretch")
-    st.caption("各 pH における中性種・イオン種のモル分率。凡例にイオン化する官能基名を明記。")
+    st.altair_chart((chart + _ph_rule(ph_sel)).properties(height=300), width="stretch")
+    st.caption("各 pH における電荷状態ごとのモル分率。破線は上で選択した pH。")
 
 
 FEATURE = Feature(
     key="pka_solubility",
-    title="pKa・溶解度",
+    title="pKa・イオン化",
     render=render,
     section="予測",
     order=20,

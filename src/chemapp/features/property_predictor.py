@@ -9,7 +9,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from chemapp.core.properties import calculate_properties, lipinski_rule_of_five
+from chemapp.core.properties import calculate_properties
 from chemapp.features.base import Feature
 from chemapp.ui.widgets import molecule_input, show_structure
 
@@ -38,18 +38,6 @@ def render() -> None:
             ]
         )
         st.dataframe(df, hide_index=True, width="stretch")
-
-    st.divider()
-    st.subheader("経口吸収の目安 — Lipinski のルールオブファイブ")
-    ro5 = lipinski_rule_of_five(mol.mol)
-    if ro5.passes:
-        st.success("Ro5 を満たします（違反 1 個以下）。")
-    else:
-        st.warning("Ro5 違反が複数あります。")
-    if ro5.violations:
-        st.write("違反項目: " + " / ".join(ro5.violations))
-    else:
-        st.write("違反項目: なし")
 
     with st.expander("この物性値について"):
         st.markdown(
